@@ -20,6 +20,35 @@ natively in ComfyUI.
 
 <sub>▶ LOOP · 4.5 s · [the whole film with sound ↗](https://huggingface.co/PedroMarinhoDev/Kandinsky-SR-ComfyUI/resolve/main/assets/video/kandinsky_sr_promo.mp4)</sub>
 
+## This fork: images in, images out
+
+This fork changes how the video node is wired, not how it thinks: the pipeline, the models and the image node are
+upstream's, untouched. What changed in `KandinskyVideoSRUpscale`:
+
+- **No thinning, exact frame counts.** Upstream thinned sources above 24 fps to 24 fps (`pipeline.frame_plan`): a
+  50 fps clip came back with about 48% of its frames at a forced 24 fps, so input and output never matched 1:1.
+  Here nothing is ever dropped: every input frame is kept, in order, exactly one output frame per input frame,
+  whatever the source rate. The model has no fps parameter — it simply treats the sequence as its training rate
+  (24 fps).
+- **`images` in, `images` out.** The `video` input and the VIDEO output are gone. The node takes an IMAGE batch
+  `[B, H, W, 3]` in [0, 1] and returns the upscaled batch in the same layout: no temp mp4, no audio, no encoder.
+  Set the playback rate where you save — Save Video / Video Combine's `fps`.
+- **Inputs `fps` and `encoder` removed**; they only fed the container and the writer. `scale`, `seed`, `overlap`,
+  `kernels`, `window_frames` and `stitch` are unchanged.
+- **`window_frames` floor 17 → 25.** A window shorter than overlap+9 (18) hops less than it overlaps: the join
+  frames get written twice, shifting the batch and losing its tail. Upstream allowed 17 and its file writer
+  silently truncated the duplicates; 25 is the first legal 1 + 8k value above the floor.
+- **Wiring:** Load Video → **Get Video Components** (ComfyUI core) → this node → Save Video (its `fps` set to the
+  source's). The shipped `example_workflows/kandinsky_video_sr.json` still shows upstream's video-in/video-out
+  wiring.
+- **The costs.** The output batch lives in RAM as float32, 12 bytes per output pixel per frame (1080 frames of
+  2400x2400 ≈ 25 GB) where upstream streamed to a file; and a source above 24 fps now costs proportionally more
+  compute than upstream's thinned run (50 fps ≈ 2x the time per second of film) with the temporal prior seeing the
+  motion at source-rate spacing — fast motion is enhanced as if slowed down.
+- **Verified without weights:** with `pipeline.upscale` stubbed, the window loop was replayed for 16
+  (length, `window_frames`) combinations — exact frame counts, no coverage holes, and every frame's value,
+  including the join cross-fades, matches an independent reconstruction.
+
 ## Video
 
 <a href="https://huggingface.co/PedroMarinhoDev/Kandinsky-SR-ComfyUI/resolve/main/assets/video/nice_compare.mp4"><img src="assets/clips/nice.webp" alt="A man eats a crumb, then speaks to the camera. Left: the source; right: Kandinsky SR x4." width="100%"></a>
@@ -37,7 +66,9 @@ natively in ComfyUI.
 
 <sub>640x360 → 2560x1440 (x4), 30 fps, 409 frames · `kandinsky6_vsr_2.0_distilled2steps_bf16`, `fast`, `stitch` pixels, seed 42 · 658.3 s on an RTX 4090 + RTX 3090 (`second_gpu`) · the same 680x760 crop of both (the face and hand).</sub>
 
-For the comparison the source is enlarged with bicubic to the output size. Every source frame is kept: the clips go into the node as frames (its `images` input), since its video input thins sources above 24 fps to 24 fps.
+For the comparison the source is enlarged with bicubic to the output size. Every source frame is kept: the clips go
+into the node as frames (its `images` input), which in this fork is the only input and never thins (upstream's video
+input thinned sources above 24 fps to 24 fps).
 
 ## Images
 
@@ -112,7 +143,9 @@ plus int8 ConvRot variants of the two transformers. The converters are in [`tool
 ## Workflows
 
 [`example_workflows/`](example_workflows/) has one workflow for video and one for images; they also show up in
-ComfyUI's template browser. Point their Load Video / Load Image nodes at your own files.
+ComfyUI's template browser. Point their Load Video / Load Image nodes at your own files. In this fork the video
+workflow needs one extra wire: the video node takes images, so put ComfyUI's **Get Video Components** between
+Load Video and it (see [This fork](#this-fork-images-in-images-out)).
 
 ## Nodes and inputs
 
@@ -124,8 +157,10 @@ runtime. Four nodes under **Kandinsky SR**:
 - **Load Kandinsky Video SR Models:** the transformer (`bf16` or `int8_convrot`), the KVAE and the two latent
   upscalers. `second_gpu` (advanced) gives a second card its own copy of the transformer and the KVAE; each card then
   takes the next tile when it is free.
-- **Kandinsky Video SR Upscale:** a video (or images) in, a video file out, with the source's audio and frame rate.
-  Sources faster than 24 fps are thinned to 24 fps, as in the reference.
+- **Kandinsky Video SR Upscale:** an image batch in, an image batch out, exactly one frame per input frame. No
+  fps, no audio, no file: the model treats the sequence as 24 fps (its training rate) and the playback rate is set
+  downstream, at the Save Video node. (Upstream took a video or images, thinned sources above 24 fps, and returned
+  a video file with the source's audio.)
 - **Load Kandinsky Image SR Model:** the image transformer (`bf16` or `int8_convrot`). The VAE is the stock FLUX.1
   VAE from ComfyUI's own **Load VAE** node.
 - **Kandinsky Image SR Upscale:** `scale` 2x or 4x, `creativity` 0-8 (how much detail the model invents; 4 is the
@@ -136,14 +171,16 @@ runtime. Four nodes under **Kandinsky SR**:
 
 | Input | Default | What it does |
 |---|---|---|
+| `images` | — | the frames to upscale, in order; all of them are kept, one output frame per input frame |
 | `scale` | 2x | 2x, 2.25x (a 1.125x pre-upscale, then 2x) or 4x |
 | `seed` | 42 | start noise; the same seed gives the same frames on any card |
 | `kernels` | fast | `fast`: custom attention, norm and decode kernels (CUDA with Triton). `exact`: the reference's arithmetic |
 | `stitch` | pixels | `pixels`: decode every tile and blend the frames, as the reference does. `latent`: blend the tiles' latents and decode each frame once: faster, a little sharper where tiles overlap |
-| `window_frames` | 361 | the longest stretch the model sees at once; longer clips run in overlapping windows (see [Long clips](#long-clips)). Lower it to use less VRAM |
+| `window_frames` | 361 | the longest stretch the model sees at once; longer batches run in overlapping windows (see [Long clips](#long-clips)). Lower it to use less VRAM; minimum 25, since a shorter window hops less than it overlaps |
 | `overlap` | 0.2 | least overlap between neighbouring tiles |
-| `encoder` | auto | NVENC HEVC / H.264 or x264 for the output file |
-| `fps` | 24 | frame rate of an `images` input |
+
+The output is an IMAGE batch `[B, H, W, 3]` float in [0, 1]. Upstream had `video` and `fps` inputs and an `encoder`
+(advanced) for its output file; this fork has none of them — see [This fork](#this-fork-images-in-images-out).
 
 </details>
 
@@ -210,7 +247,8 @@ with Triton; without them the nodes run the plain paths, which are much slower f
 
 There is no length limit. A clip longer than `window_frames` (361 frames, 15 s at 24 fps) runs as overlapping
 windows: each goes through the whole pipeline, neighbours share 9 frames, and those are cross-faded. Frames are read
-and written a window at a time, so memory does not grow with the clip.
+and written a window at a time, so the model's memory does not grow with the clip (in this fork the returned image
+batch does — see [This fork](#this-fork-images-in-images-out)).
 
 Where two windows meet, detail softens slightly for about a third of a second, because the two windows render the
 shared frames a little differently. Smaller windows (for example 121) use much less VRAM and are faster per frame,
